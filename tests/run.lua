@@ -138,6 +138,113 @@ test("profiles", function()
     eq(s.active_profile, "Default")
 end)
 
+-- Sensitivity levels
+local function makeS(list, sensitivity)
+    return Matcher.new{ entries = Matcher.parseEntries(list), sensitivity = sensitivity }
+end
+
+test("sensitivity exact", function()
+    local x = makeS("damn\n", "exact")
+    eq(masked(x, "damn"), "damn"); eq(masked(x, "damns"), nil); eq(masked(x, "damned"), nil)
+end)
+
+test("sensitivity plurals", function()
+    local x = makeS("damn\nparty\n", "plurals")
+    eq(masked(x, "damns"), "damns"); eq(masked(x, "parties"), "parties"); eq(masked(x, "damned"), nil)
+end)
+
+test("sensitivity forms", function()
+    local x = makeS("damn\ncrap\nhate\nhell\nbitch\nfuck\nparty\npiss\n", "forms")
+    for _, w in ipairs({ "damns", "damned", "damning", "Damnin'", "crappy", "crapped", "crapping",
+            "hating", "hated", "hates", "hellish", "bitches", "bitchy", "bitchiest", "fucker", "fuckers",
+            "fucking", "parties", "partied", "pissed", "pisses" }) do
+        local core = w:gsub("'$", "")
+        eq(masked(x, w), core, w)
+    end
+    eq(masked(x, "damned's"), "damned")
+    for _, w in ipairs({ "damnation", "hello", "shell", "scrap", "hat", "pis" }) do
+        eq(masked(x, w), nil, w)
+    end
+    eq(x:textMayMatch("They were hating it."), true)
+end)
+
+test("sensitivity partial", function()
+    local x = makeS("shit\nfuck\nhell\nass\n!shell\n!hello\n!class\n", "partial")
+    eq(masked(x, "bullshit"), "bullshit"); eq(masked(x, "Motherfuckers,"), "Motherfuckers")
+    eq(masked(x, "hellhole"), "hellhole")
+    eq(masked(x, "shell"), nil, "exception"); eq(masked(x, "shells"), nil, "exception form")
+    eq(masked(x, "seashell"), nil, "exception inside word"); eq(masked(x, "nutshells"), nil)
+    eq(masked(x, "Hello!"), nil); eq(masked(x, "classes"), nil)
+    eq(masked(x, "dumbass"), "dumbass")
+    eq(masked(make("ab\n"), "abba"), nil, "short words not partial")
+end)
+
+test("exceptions with forms", function()
+    local x = makeS("cock\n!cocking\n!cocked\n", "forms")
+    eq(masked(x, "cocks"), "cocks"); eq(masked(x, "cocking"), nil); eq(masked(x, "Cocked"), nil)
+end)
+
+test("phrases with forms", function()
+    local x = makeS("piece of shit\n", "forms")
+    eq(x:matchPhraseEnding({ "pieces", "of", "shit" }), 3)
+    eq(makeS("piece of shit\n", "exact"):matchPhraseEnding({ "pieces", "of", "shit" }), nil)
+end)
+
+test("plurals option still works", function()
+    eq(mp.sensitivity, "plurals"); eq(m.sensitivity, "exact")
+end)
+
+-- Substitutes
+local function repl(mm, token)
+    local spans = mm:matchToken(token)
+    if not spans then return nil end
+    local parts = {}
+    for _, s in ipairs(spans) do parts[#parts + 1] = tostring(s[3]) end
+    return table.concat(parts, "|")
+end
+
+test("parse substitutes", function()
+    local e = Matcher.parseEntries("damn = darn\nson of a = son of a gun\nhell\n!hello\nfoo=\n")
+    eq(e[1].text, "damn"); eq(e[1].sub, "darn"); eq(e[1].kind, "word")
+    eq(e[2].kind, "phrase"); eq(e[2].text, "son of a"); eq(e[2].sub, "son of a gun")
+    eq(e[3].sub, nil)
+    eq(e[4].kind, "exception"); eq(e[4].text, "hello")
+    eq(e[5].text, "foo"); eq(e[5].sub, nil)
+end)
+
+test("substitute replacement", function()
+    local x = makeS("damn = darn\nshit = crap\nfuck = freak\nhell\nparty = fete\nbitch = witch\n", "forms")
+    eq(repl(x, "damn"), "darn"); eq(repl(x, "Damn!"), "Darn"); eq(repl(x, "DAMN"), "DARN")
+    eq(repl(x, "damned"), "darned"); eq(repl(x, "Damnin'"), "Darnin")
+    eq(repl(x, "shitty"), "crappy"); eq(repl(x, "shitting"), "crapping"); eq(repl(x, "shits"), "craps")
+    eq(repl(x, "fuckers"), "freakers"); eq(repl(x, "Fucking"), "Freaking")
+    eq(repl(x, "bitches"), "witches"); eq(repl(x, "parties"), "fetes")
+    eq(repl(x, "damn's"), "darn"); eq(masked(x, "damn's"), "damn")
+    eq(repl(x, "hell"), "nil", "no substitute")
+    eq(repl(x, "damn-shit"), "darn|crap")
+end)
+
+test("substitute partial", function()
+    local x = makeS("shit = crap\nfuck = freak\n", "partial")
+    eq(repl(x, "bullshit"), "bullcrap"); eq(repl(x, "Bullshitting"), "Bullcrapping")
+    eq(repl(x, "shithead"), "craphead"); eq(repl(x, "Motherfuckers"), "Motherfreakers")
+end)
+
+test("inflect", function()
+    eq(Matcher.inflect("darn", "ed"), "darned"); eq(Matcher.inflect("hate", "ing"), "hating")
+    eq(Matcher.inflect("crud", "y", true), "cruddy"); eq(Matcher.inflect("crud", "y"), "crudy")
+    eq(Matcher.inflect("party", "s"), "parties"); eq(Matcher.inflect("box", "s"), "boxes")
+    eq(Matcher.inflect("party", "ed"), "partied"); eq(Matcher.inflect("free", "ing"), "freeing")
+end)
+
+test("substitute phrases and sequence", function()
+    local x = makeS("son of a = son of a gun\ndamn = darn\n", "exact")
+    local len, r = x:matchPhraseEnding({ "son", "of", "a" }, { "Son", "of", "a" })
+    eq(len, 3); eq(r, "Son of a gun")
+    local hits = x:matchSequence({ "Damn,", "you", "son", "of", "a" })
+    eq(#hits, 2); eq(hits[1].repl, "Darn"); eq(hits[2].first, 3); eq(hits[2].repl, "son of a gun")
+end)
+
 -- Word list file round trip
 local tmp = os.tmpname()
 os.remove(tmp)
@@ -165,6 +272,25 @@ test("wordlist add goes to General section", function()
     eq(entries[2].text, "baz"); eq(entries[2].category, "General")
     eq(WordList.remove(path, "bar"), true)
     eq(WordList.read(path), "# header\nfoo\nbaz\n\n[Strong]\n")
+    os.remove(path)
+end)
+
+test("wordlist substitutes", function()
+    local path = os.tmpname()
+    WordList.write(path, "# c\ndamn\nhell = heck\n\n[Strong]\nfrak\n")
+    eq(WordList.contains(WordList.read(path), "hell"), true)
+    eq(WordList.getSubstitute(WordList.read(path), "HELL"), "heck")
+    eq(WordList.getSubstitute(WordList.read(path), "damn"), nil)
+    eq(WordList.add(path, "hell = blazes"), false, "already listed")
+    eq(WordList.setSubstitute(path, "damn", "darn"), true)
+    eq(WordList.setSubstitute(path, "frak", " frell "), true)
+    eq(WordList.setSubstitute(path, "hell", ""), true)
+    eq(WordList.setSubstitute(path, "hell", nil), false, "unchanged")
+    eq(WordList.setSubstitute(path, "crap", "crud"), true, "adds new")
+    eq(WordList.read(path), "# c\ndamn = darn\nhell\ncrap = crud\n\n[Strong]\nfrak = frell\n")
+    eq(WordList.remove(path, "damn"), true)
+    eq(WordList.remove(path, "crap = crud"), true)
+    eq(WordList.read(path), "# c\nhell\n\n[Strong]\nfrak = frell\n")
     os.remove(path)
 end)
 

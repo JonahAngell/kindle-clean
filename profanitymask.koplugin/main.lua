@@ -17,8 +17,10 @@ local Blitbuffer = require("ffi/blitbuffer")
 local DataStorage = require("datastorage")
 local Dispatcher = require("dispatcher")
 local Font = require("ui/font")
+local Geom = require("ui/geometry")
 local InfoMessage = require("ui/widget/infomessage")
 local InputDialog = require("ui/widget/inputdialog")
+local MultiInputDialog = require("ui/widget/multiinputdialog")
 local Screen = require("device").screen
 local TextWidget = require("ui/widget/textwidget")
 local UIManager = require("ui/uimanager")
@@ -33,6 +35,7 @@ local WordList = require("wordlist")
 
 local ok_utf8proc, Utf8Proc = pcall(require, "ffi/utf8proc")
 local lower = ok_utf8proc and Utf8Proc.lowercase or string.lower
+local upper = ok_utf8proc and Utf8Proc.uppercase or string.upper
 
 local SETTINGS_KEY = "profanity_mask"
 local BOOK_MODE_KEY = "profanity_mask_mode"
@@ -42,7 +45,15 @@ local MAX_TOKENS_PER_PAGE = 3000
 local DEFAULTS = {
     enabled = true,
     style = "black",  -- black | gray | asterisks | blank
-    plurals = false,
+    sensitivity = "forms", -- exact | plurals | forms | partial
+    substitutes = true, -- show "word = substitute" entries as the substitute
+}
+
+local SENSITIVITIES = {
+    { id = "exact", short = _("exact"), text = _("Exact word only") },
+    { id = "plurals", short = _("plurals"), text = _("Plurals (damns, parties)") },
+    { id = "forms", short = _("word forms"), text = _("Word forms (damned, damning, crappy)") },
+    { id = "partial", short = _("partial"), text = _("Inside other words (bullshit)") },
 }
 
 local STYLES = {
@@ -60,6 +71,11 @@ local ProfanityMask = WidgetContainer:extend{
 function ProfanityMask:init()
     self.list_path = DataStorage:getDataDir() .. "/profanity.txt"
     self.settings = G_reader_settings:readSetting(SETTINGS_KEY, {})
+    if self.settings.sensitivity == nil and self.settings.plurals ~= nil then
+        -- Older versions only had the "Also match plurals" toggle.
+        self.settings.sensitivity = self.settings.plurals and "forms" or "exact"
+    end
+    self.settings.plurals = nil
     for k, v in pairs(DEFAULTS) do
         if self.settings[k] == nil then self.settings[k] = v end
     end
@@ -95,8 +111,9 @@ function ProfanityMask:loadWordList()
     self.categories = Matcher.categories(entries)
     self.matcher = Matcher.new{
         entries = entries,
-        plurals = self.settings.plurals,
+        sensitivity = self.settings.sensitivity,
         lower = lower,
+        upper = upper,
         disabled_categories = Profiles.disabled(self.settings, self:getProfile()),
     }
     self:invalidate()
@@ -164,7 +181,10 @@ function ProfanityMask:refresh()
 end
 
 function ProfanityMask:onUpdatePos() self:invalidate() end
-function ProfanityMask:onDocumentRerendered() self:invalidate() end
+function ProfanityMask:onDocumentRerendered()
+    self.sub_font = nil
+    self:invalidate()
+end
 function ProfanityMask:onSetDimensions() self:invalidate() end
 
 function ProfanityMask:onToggleProfanityMask()
@@ -205,6 +225,43 @@ local function subRange(ws, we, token, s, e)
     return ws, we
 end
 
+-- Spread a substitute over the boxes of one match (a phrase may wrap onto
+-- several lines): each box gets `text`, possibly "" (painted blank).
+local function distributeText(text, boxes)
+    if not text or #boxes == 0 then return end
+    if #boxes == 1 then
+        boxes[1].text = text
+        return
+    end
+    local words = {}
+    for w in text:gmatch("%S+") do words[#words + 1] = w end
+    local total = 0
+    for __, b in ipairs(boxes) do
+        b.text = ""
+        total = total + b.w
+    end
+    if #words <= 1 then
+        local widest = boxes[1]
+        for __, b in ipairs(boxes) do
+            if b.w > widest.w then widest = b end
+        end
+        widest.text = text
+        return
+    end
+    -- Give each word to the box where its share of the text falls.
+    local parts = {}
+    for i, w in ipairs(words) do
+        local at = (i - 0.5) / #words * total
+        local acc, k = 0, #boxes
+        for j, b in ipairs(boxes) do
+            acc = acc + b.w
+            if at <= acc then k = j break end
+        end
+        parts[k] = parts[k] and (parts[k] .. " " .. w) or w
+    end
+    for j, b in ipairs(boxes) do b.text = parts[j] or "" end
+end
+
 function ProfanityMask:collectBoxes()
     local doc = self.ui.document
     local sw, sh = Screen:getWidth(), Screen:getHeight()
@@ -213,7 +270,7 @@ function ProfanityMask:collectBoxes()
     if not self.matcher:textMayMatch(res.text) then return {} end
 
     local ranges = {}
-    local window, starts = {}, {}
+    local window, raw, starts = {}, {}, {}
     local max_window = self.matcher.max_phrase_len
 
     local ws = doc:getPrevVisibleWordStart(res.pos0) or res.pos0
@@ -228,19 +285,21 @@ function ProfanityMask:collectBoxes()
             if spans then
                 for __, sp in ipairs(spans) do
                     local xs, xe = subRange(ws, we, token, sp[1], sp[2])
-                    ranges[#ranges + 1] = { xs, xe }
+                    ranges[#ranges + 1] = { xs, xe, sp[3] }
                 end
             end
             if max_window > 1 and norm ~= "" then
                 window[#window + 1] = norm
+                raw[#raw + 1] = token
                 starts[#starts + 1] = ws
                 if #window > max_window then
                     table.remove(window, 1)
+                    table.remove(raw, 1)
                     table.remove(starts, 1)
                 end
-                local n = self.matcher:matchPhraseEnding(window)
+                local n, repl = self.matcher:matchPhraseEnding(window, raw)
                 if n then
-                    ranges[#ranges + 1] = { starts[#starts - n + 1], we }
+                    ranges[#ranges + 1] = { starts[#starts - n + 1], we, repl }
                 end
             end
         end
@@ -252,13 +311,16 @@ function ProfanityMask:collectBoxes()
 
     local boxes = {}
     for __, r in ipairs(ranges) do
+        local range_boxes = {}
         for __, b in ipairs(doc:getScreenBoxesFromPositions(r[1], r[2], true)) do
             local x0, y0 = math.max(b.x, 0), math.max(b.y, 0)
             local x1, y1 = math.min(b.x + b.w, sw), math.min(b.y + b.h, sh)
             if x1 > x0 and y1 > y0 then
-                boxes[#boxes + 1] = { x = x0, y = y0, w = x1 - x0, h = y1 - y0 }
+                range_boxes[#range_boxes + 1] = { x = x0, y = y0, w = x1 - x0, h = y1 - y0 }
             end
         end
+        distributeText(r[3], range_boxes)
+        for __, b in ipairs(range_boxes) do boxes[#boxes + 1] = b end
     end
     return boxes
 end
@@ -301,6 +363,7 @@ function ProfanityMask:collectPageRects(page)
     local reflow = doc.configurable and doc.configurable.text_wrap == 1
     local rects = {}
     for __, h in ipairs(self.matcher:matchSequence(texts)) do
+        local hit_rects = {}
         for i = h.first, h.last do
             local w = words[i]
             local x0, x1 = w.x0, w.x1
@@ -316,12 +379,14 @@ function ProfanityMask:collectPageRects(page)
                 local boxes = doc:getPageBoxesFromPositions(page,
                     { x = x0 + 0.5, y = ym, page = page }, { x = x1 - 0.5, y = ym, page = page })
                 for __, b in ipairs(boxes or {}) do
-                    rects[#rects + 1] = { x = b.x, y = b.y, w = b.w, h = b.h }
+                    hit_rects[#hit_rects + 1] = { x = b.x, y = b.y, w = b.w, h = b.h }
                 end
             else
-                rects[#rects + 1] = { x = x0, y = w.y0, w = x1 - x0, h = w.y1 - w.y0 }
+                hit_rects[#hit_rects + 1] = { x = x0, y = w.y0, w = x1 - x0, h = w.y1 - w.y0 }
             end
         end
+        distributeText(h.repl, hit_rects)
+        for __, r in ipairs(hit_rects) do rects[#rects + 1] = r end
     end
     return rects
 end
@@ -345,12 +410,12 @@ function ProfanityMask:getPagingBoxes()
             if cacheable then self.page_cache[page] = rects end
         end
         for __, r in ipairs(rects) do
-            local b = view:pageToScreenTransform(page, r)
+            local b = view:pageToScreenTransform(page, Geom:new{ x = r.x, y = r.y, w = r.w, h = r.h })
             if b then
                 local x0, y0 = math.max(math.floor(b.x), 0), math.max(math.floor(b.y), 0)
                 local x1, y1 = math.min(math.ceil(b.x + b.w), sw), math.min(math.ceil(b.y + b.h), sh)
                 if x1 > x0 and y1 > y0 then
-                    boxes[#boxes + 1] = { x = x0, y = y0, w = x1 - x0, h = y1 - y0 }
+                    boxes[#boxes + 1] = { x = x0, y = y0, w = x1 - x0, h = y1 - y0, text = r.text }
                 end
             end
         end
@@ -378,6 +443,61 @@ local function paintAsterisks(bb, b)
     stars:free()
 end
 
+-- Font for substitutes: the book's font when it can be found, else the UI font.
+function ProfanityMask:getSubstituteFont()
+    if self.sub_font then return self.sub_font end
+    local font = "cfont"
+    if self.ui.rolling and self.ui.document.getFontFace then
+        local ok, path, index = pcall(function()
+            local cre = require("document/credocument"):engineInit()
+            return cre.getFontFaceFilenameAndFaceIndex(self.ui.document:getFontFace())
+        end)
+        if ok and path then
+            local ok_face, face = pcall(Font.getFace, Font, path, 12, index)
+            if ok_face and face then
+                font = { path = path, index = index }
+            end
+        end
+    end
+    self.sub_font = font
+    return font
+end
+
+local function getFace(font, size)
+    if type(font) == "table" then
+        local ok, face = pcall(Font.getFace, Font, font.path, size, font.index)
+        if ok and face then return face end
+    end
+    return Font:getFace("cfont", size)
+end
+
+-- White box with `text` drawn over it, shrunk to fit the box if needed.
+function ProfanityMask:paintSubstitute(bb, b, text)
+    bb:paintRect(b.x, b.y, b.w, b.h, Blitbuffer.COLOR_WHITE)
+    if text == "" then return end
+    local font = self:getSubstituteFont()
+    -- Font:getFace() scales by DPI; undo that so the glyphs fit the box.
+    local scale = Screen:scaleBySize(1000) / 1000
+    local size = math.max(6, math.floor(b.h * 0.8 / scale))
+    local min_size = math.max(6, math.floor(size * 0.6))
+    local widget
+    for __ = 1, 4 do
+        widget = TextWidget:new{ text = text, face = getFace(font, size), padding = 0 }
+        local w = widget:getSize().w
+        if w <= b.w or size <= min_size then break end
+        widget:free()
+        widget = nil
+        size = math.max(min_size, math.floor(size * b.w / w))
+    end
+    if not widget or widget:getSize().w > b.w then
+        if widget then widget:free() end
+        widget = TextWidget:new{ text = text, face = getFace(font, size), padding = 0, max_width = b.w }
+    end
+    local sz = widget:getSize()
+    widget:paintTo(bb, b.x + math.floor((b.w - sz.w) / 2), b.y + math.floor((b.h - sz.h) / 2))
+    widget:free()
+end
+
 function ProfanityMask:paintTo(bb, x, y)
     if not self:isActive() or self.matcher:isEmpty() then return end
     local boxes
@@ -389,8 +509,11 @@ function ProfanityMask:paintTo(bb, x, y)
         return
     end
     local style = self.settings.style
+    local substitutes = self.settings.substitutes
     for __, b in ipairs(boxes) do
-        if style == "gray" then
+        if substitutes and b.text then
+            self:paintSubstitute(bb, b, b.text)
+        elseif style == "gray" then
             bb:paintRect(b.x, b.y, b.w, b.h, Blitbuffer.COLOR_DARK_GRAY)
         elseif style == "blank" then
             bb:paintRect(b.x, b.y, b.w, b.h, Blitbuffer.COLOR_WHITE)
@@ -406,18 +529,71 @@ end
 -- Word list editing
 ---------------------------------------------------------------------------
 
-function ProfanityMask:addWord(word)
-    local added, err = WordList.add(self.list_path, word, lower)
+function ProfanityMask:addWord(word, sub)
+    word = WordList.splitEntry(word)
+    sub = sub and sub:gsub("^%s+", ""):gsub("%s+$", "") or ""
+    local content = WordList.ensure(self.list_path)
+    local listed = WordList.contains(content, word, lower)
+    local changed, err, msg
+    if sub ~= "" then
+        changed, err = WordList.setSubstitute(self.list_path, word, sub, lower)
+        msg = listed and T(_("Substitute for %1: %2"), word, sub) or T(_("Added: %1 → %2"), word, sub)
+    else
+        changed, err = WordList.add(self.list_path, word, lower)
+        msg = changed and T(_("Added: %1"), word) or T(_("Already in list: %1"), word)
+    end
     if err then
         UIManager:show(InfoMessage:new{ text = T(_("Could not save word list:\n%1"), err) })
         return
     end
     self:loadWordList()
     self:refresh()
-    UIManager:show(InfoMessage:new{
-        text = added and T(_("Added: %1"), word) or T(_("Already in list: %1"), word),
-        timeout = 2,
-    })
+    UIManager:show(InfoMessage:new{ text = msg, timeout = 2 })
+end
+
+function ProfanityMask:setSubstitute(word, sub)
+    local _changed, err = WordList.setSubstitute(self.list_path, word, sub, lower)
+    if err then
+        UIManager:show(InfoMessage:new{ text = T(_("Could not save word list:\n%1"), err) })
+        return
+    end
+    self:loadWordList()
+    self:refresh()
+end
+
+function ProfanityMask:showSubstituteDialog(word, touchmenu_instance)
+    local current = WordList.getSubstitute(WordList.read(self.list_path) or "", word, lower)
+    local dialog
+    local function done(sub)
+        UIManager:close(dialog)
+        self:setSubstitute(word, sub)
+        if touchmenu_instance then touchmenu_instance:updateItems() end
+    end
+    dialog = InputDialog:new{
+        title = T(_("Substitute for \"%1\""), word),
+        description = _("Shown in place of the word. Endings and capitals follow the original (damned → darned)."),
+        input = current or "",
+        input_hint = _("e.g. darn"),
+        buttons = {{
+            {
+                text = _("Cancel"),
+                id = "close",
+                callback = function() UIManager:close(dialog) end,
+            },
+            {
+                text = _("Remove"),
+                enabled = current ~= nil,
+                callback = function() done(nil) end,
+            },
+            {
+                text = _("Save"),
+                is_enter_default = true,
+                callback = function() done(dialog:getInputText()) end,
+            },
+        }},
+    }
+    UIManager:show(dialog)
+    dialog:onShowKeyboard()
 end
 
 function ProfanityMask:removeWord(word)
@@ -494,9 +670,12 @@ end
 
 function ProfanityMask:showAddWordDialog(prefill)
     local dialog
-    dialog = InputDialog:new{
+    dialog = MultiInputDialog:new{
         title = _("Add word or phrase to mask"),
-        input = prefill or "",
+        fields = {
+            { text = prefill or "", hint = _("word or phrase") },
+            { text = "", hint = _("substitute (optional), e.g. darn") },
+        },
         buttons = {{
             {
                 text = _("Cancel"),
@@ -507,10 +686,11 @@ function ProfanityMask:showAddWordDialog(prefill)
                 text = _("Add"),
                 is_enter_default = true,
                 callback = function()
-                    local word = dialog:getInputText()
+                    local fields = dialog:getFields()
                     UIManager:close(dialog)
+                    local word = fields[1]
                     if word and word:match("%S") then
-                        self:addWord(word)
+                        self:addWord(word, fields[2])
                     end
                 end,
             },
@@ -568,6 +748,57 @@ function ProfanityMask:addToMainMenu(menu_items)
                 self:refresh()
             end,
         }
+    end
+
+    style_items[#style_items].separator = true
+    style_items[#style_items + 1] = {
+        text = _("Show substitutes"),
+        help_text = _("Words with a substitute in the word list (damn = darn) show the substitute instead of a mask."),
+        checked_func = function() return self.settings.substitutes end,
+        callback = function()
+            self.settings.substitutes = not self.settings.substitutes
+            self:saveSettings()
+            self:refresh()
+        end,
+    }
+
+    local sensitivity_items = {}
+    for __, lvl in ipairs(SENSITIVITIES) do
+        sensitivity_items[#sensitivity_items + 1] = {
+            text = lvl.text,
+            radio = true,
+            checked_func = function() return self.settings.sensitivity == lvl.id end,
+            callback = function()
+                self.settings.sensitivity = lvl.id
+                self:reload()
+            end,
+        }
+    end
+    sensitivity_items[#sensitivity_items].help_text =
+        _("Also masks listed words inside longer words. This can catch innocent words (hell → hello, shell); add those to the word list with a leading ! (e.g. !hello) to never mask them.")
+
+    local function substituteItems()
+        local items = {}
+        local content = WordList.read(self.list_path) or ""
+        for __, entry in ipairs(WordList.entries(content)) do
+            local word = WordList.splitEntry(entry)
+            if word:sub(1, 1) ~= "!" and word:sub(1, 3) ~= "re:" then
+                items[#items + 1] = {
+                    text_func = function()
+                        local sub = WordList.getSubstitute(WordList.read(self.list_path) or "", word, lower)
+                        return sub and T("%1 → %2", word, sub) or word
+                    end,
+                    keep_menu_open = true,
+                    callback = function(touchmenu_instance)
+                        self:showSubstituteDialog(word, touchmenu_instance)
+                    end,
+                }
+            end
+        end
+        if #items == 0 then
+            items[1] = { text = _("(word list is empty)"), enabled = false }
+        end
+        return items
     end
 
     local function categoryItems()
@@ -687,12 +918,15 @@ function ProfanityMask:addToMainMenu(menu_items)
                 sub_item_table_func = categoryItems,
             },
             {
-                text = _("Also match plurals"),
-                checked_func = function() return self.settings.plurals end,
-                callback = function()
-                    self.settings.plurals = not self.settings.plurals
-                    self:reload()
+                text_func = function()
+                    for __, lvl in ipairs(SENSITIVITIES) do
+                        if lvl.id == self.settings.sensitivity then
+                            return T(_("Match sensitivity: %1"), lvl.short)
+                        end
+                    end
+                    return _("Match sensitivity")
                 end,
+                sub_item_table = sensitivity_items,
                 separator = true,
             },
             {
@@ -703,6 +937,10 @@ function ProfanityMask:addToMainMenu(menu_items)
                 text = _("Add word…"),
                 keep_menu_open = true,
                 callback = function() self:showAddWordDialog() end,
+            },
+            {
+                text = _("Substitutes"),
+                sub_item_table_func = substituteItems,
             },
             {
                 text = _("Remove word"),

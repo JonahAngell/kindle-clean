@@ -15,8 +15,19 @@ WordList.DEFAULT_CONTENT = [[
 # Profanity Mask word list
 #
 # One word or phrase per line. Matching ignores case and surrounding
-# punctuation; possessives (word's) are always masked, plurals optionally.
+# punctuation; possessives (word's) are always masked. Depending on the
+# match sensitivity (Profanity filter > Match sensitivity), other forms are
+# found too, e.g. "damn" also masks damns, damned, damning and damnin'.
 # Lines starting with # are comments.
+#
+# Add "= substitute" to show another word instead of a mask:
+#   damn = darn
+# ("Damned" then reads "Darned".)
+#
+# Lines starting with ! are never masked. Use them for innocent words that
+# the "partial words" sensitivity would otherwise catch:
+#   !hello
+#   !shell
 #
 # Optional category headers group the entries that follow them, e.g.
 #   [Strong]
@@ -71,9 +82,32 @@ function WordList.ensure(path)
     return WordList.read(path) or WordList.DEFAULT_CONTENT
 end
 
+-- Comparison key of an entry: its word or phrase, without any substitute.
 local function normalize(line, lower)
-    local s = line:gsub("^%s+", ""):gsub("%s+$", ""):gsub("%s+", " ")
+    local key = line:match("^(.-)%s*=") or line
+    local s = key:gsub("^%s+", ""):gsub("%s+$", ""):gsub("%s+", " ")
     return lower(s)
+end
+
+--- Split an entry line into (word or phrase, substitute or nil).
+function WordList.splitEntry(line)
+    local key, sub = line:match("^%s*(.-)%s*=%s*(.-)%s*$")
+    if not key then
+        return (line:gsub("^%s+", ""):gsub("%s+$", "")), nil
+    end
+    return key, sub ~= "" and sub or nil
+end
+
+--- The substitute set for `word`, if any.
+function WordList.getSubstitute(content, word, lower)
+    lower = lower or string.lower
+    local target = normalize(word, lower)
+    for _, entry in ipairs(WordList.entries(content)) do
+        if normalize(entry, lower) == target then
+            local _, sub = WordList.splitEntry(entry)
+            return sub
+        end
+    end
 end
 
 local function isEntryLine(line)
@@ -141,6 +175,37 @@ function WordList.add(path, word, lower)
     table.insert(lines, at, word)
     local ok, err = writeAtomic(path, table.concat(lines, "\n") .. "\n")
     return ok, err
+end
+
+--[[--
+Set (or clear, with nil/"") the substitute of `word`, keeping the entry where
+it is. Adds the word to the General section if it isn't listed yet.
+@treturn bool changed
+@treturn string|nil error message
+--]]
+function WordList.setSubstitute(path, word, sub, lower)
+    lower = lower or string.lower
+    word = WordList.splitEntry((word:gsub("[\r\n]", " ")))
+    sub = sub and sub:gsub("[\r\n=]", " "):gsub("^%s+", ""):gsub("%s+$", "") or ""
+    if word == "" then return false end
+    local line = sub ~= "" and (word .. " = " .. sub) or word
+    local content = WordList.ensure(path)
+    if not WordList.contains(content, word, lower) then
+        return WordList.add(path, line, lower)
+    end
+    local target = normalize(word, lower)
+    local lines, changed = splitLines(content), false
+    for i, l in ipairs(lines) do
+        if isEntryLine(l) and normalize(l, lower) == target then
+            local indent = l:match("^%s*")
+            if l ~= indent .. line then
+                lines[i] = indent .. line
+                changed = true
+            end
+        end
+    end
+    if not changed then return false end
+    return writeAtomic(path, table.concat(lines, "\n") .. "\n")
 end
 
 --[[--
